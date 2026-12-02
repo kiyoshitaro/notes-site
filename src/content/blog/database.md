@@ -4,7 +4,7 @@ pubDate: "2026-05-06"
 published: true
 contents_table: true
 pinned: false
-description: "Ghi chú về database: SQL/NoSQL/NewSQL, ACID vs BASE, bản chất Write-Ahead Log (LSN, checkpoint, idempotent replay), recovery ARIES, replication & PITR, MVCC, isolation levels, locking, CDC, và bản đồ storage engine."
+description: "Ghi chú về database: SQL/NoSQL/NewSQL, ACID vs BASE, bản chất Write-Ahead Log (LSN, checkpoint, idempotent replay), recovery ARIES, replication & PITR, phân cấp và quy hoạch multi-tenant, MVCC, isolation levels, locking, CDC, và bản đồ storage engine."
 cat: "misc"
 useKatex: false
 ---
@@ -33,6 +33,13 @@ useKatex: false
     - [WAL → Backup \& PITR](#wal--backup--pitr)
     - [Cùng một ý tưởng ở khắp mọi nơi](#cùng-một-ý-tưởng-ở-khắp-mọi-nơi)
     - [Tóm tắt bản chất](#tóm-tắt-bản-chất)
+  - [Phân cấp đối tượng: Instance → Database → Schema → Table](#phân-cấp-đối-tượng-instance--database--schema--table)
+    - [Bản đồ các tầng](#bản-đồ-các-tầng)
+    - [Database vs Schema trong PostgreSQL](#database-vs-schema-trong-postgresql)
+    - [Vì sao MySQL/MariaDB gộp database và schema làm một](#vì-sao-mysqlmariadb-gộp-database-và-schema-làm-một)
+    - [Dự án này chiếm tài nguyên của dự án khác thế nào](#dự-án-này-chiếm-tài-nguyên-của-dự-án-khác-thế-nào)
+    - [Replica và backup cắt ở tầng nào](#replica-và-backup-cắt-ở-tầng-nào)
+    - [Chọn mô hình và quy hoạch](#chọn-mô-hình-và-quy-hoạch)
   - [Vòng đời câu lệnh SQL](#vòng-đời-câu-lệnh-sql)
     - [1. Syntax Check](#1-syntax-check)
     - [2. Semantic Check](#2-semantic-check)
@@ -510,6 +517,267 @@ Khi đã nắm WAL, sẽ thấy nó không phải kỹ thuật riêng của RDBM
 4. **ARIES = Analysis → Redo (repeating history) → Undo (ghi CLR)**. PG bỏ pha Undo nhờ MVCC; InnoDB/Oracle giữ nó nhờ undo log — hai cái giá khác nhau cho cùng một bài toán.
 5. **Cùng một dòng WAL** phục vụ 4 mục đích: crash recovery, replication, PITR, CDC. Vì vậy "bật CDC" chỉ là đọc lại thứ vốn đã có, không phải thêm hạ tầng ghi mới.
 6. **Durability là một dải, không phải công tắc** — chọn điểm trên dải đó chính là chọn RPO cho hệ thống của bạn.
+
+---
+
+## Phân cấp đối tượng: Instance → Database → Schema → Table
+
+Khi nhiều dự án dùng chung database, câu hỏi cốt lõi là: **dự án A tải nặng thì dự án B có bị ảnh hưởng không?** Câu trả lời tuỳ vào việc hai dự án tách nhau ở tầng nào.
+
+### Bản đồ các tầng
+
+```mermaid
+flowchart TB
+  subgraph HOST["Máy / VM / Pod: CPU, RAM, disk thật"]
+    subgraph INST["Instance (PostgreSQL gọi là database cluster)"]
+      subgraph SHARED["Dùng chung cho mọi database"]
+        direction LR
+        R["Role (user)"]
+        MC["max_connections"]
+        SB["Cache<br/>shared_buffers"]
+        W["Một dòng WAL"]
+      end
+      subgraph DBA["Database proj_a: catalog riêng"]
+        direction LR
+        S1["Schema public<br/>table, index…"]
+        S2["Schema billing<br/>table, index…"]
+      end
+      subgraph DBB["Database proj_b: catalog riêng"]
+        S3["Schema public<br/>table, index…"]
+      end
+      SHARED ~~~ DBA
+      SHARED ~~~ DBB
+    end
+  end
+```
+
+- **Instance**: một chương trình PostgreSQL đang chạy, với RAM, WAL và port của nó.
+- **Database**: một bộ catalog (định nghĩa bảng, kiểu, hàm) và một thư mục file.
+- **Schema**: chỉ là tiền tố tên, như `billing` trong `billing.invoices`.
+
+Điểm quan trọng nhất: CPU, RAM và đĩa được cấp cho *instance*, không cấp cho database nào bên trong. Tên và quyền tách dần qua từng tầng, còn tài nguyên chỉ tách ở tầng trên cùng.
+
+### Database vs Schema trong PostgreSQL
+
+Hai schema nằm chung một catalog, nên một câu query thấy cả hai: join, foreign key, transaction chéo đều được, không cần đổi connection.
+
+Hai database là hai catalog. Connection phải nạp catalog mới hiểu được SQL, nên nó gắn cứng vào một database từ lúc mở; database kia với nó coi như không tồn tại. Muốn sang bên kia phải mở connection khác.
+
+Nhưng ranh giới này **chỉ là logic**. Hai database cùng instance vẫn chung CPU, cache, WAL và `max_connections`, và PostgreSQL không có cơ chế chia tài nguyên theo database. Tạo database riêng cho cảm giác đã tách biệt, trong khi về tài nguyên thì chưa tách gì.
+
+### Vì sao MySQL/MariaDB gộp database và schema làm một
+
+Chuẩn SQL có ba tầng: catalog → schema → table. MySQL **không có tầng catalog** và gọi tầng schema là "database":
+
+Lý do: MySQL thời đầu coi database chỉ là một thư mục chứa file bảng, không có catalog riêng để nạp, nên connection không bị buộc vào database nào. Vì vậy **"database-per-tenant" trên MySQL tương đương "schema-per-tenant" trên PostgreSQL**: nhẹ, chung connection, join chéo được.
+
+### Dự án này chiếm tài nguyên của dự án khác thế nào
+
+Hai database cùng instance giành nhau năm thứ:
+
+```mermaid
+flowchart LR
+  A["Dự án A<br/>database proj_a"]
+  subgraph SH["Dùng chung trong instance"]
+    C["Slot connection"]
+    CPU["CPU"]
+    BUF["Cache"]
+    IO["Disk: IO và dung lượng"]
+    WAL["WAL và replica"]
+  end
+  B["Dự án B<br/>database proj_b"]
+  A -- "mở quá nhiều connection" --> C
+  A -- "query nặng" --> CPU
+  A -- "quét bảng lớn" --> BUF
+  A -- "sort lớn, dữ liệu phình" --> IO
+  A -- "ghi hàng loạt" --> WAL
+  C -- "không kết nối được" --> B
+  CPU -- "chậm" --> B
+  BUF -- "chậm" --> B
+  IO -- "chậm, đầy đĩa" --> B
+  WAL -- "replica trễ" --> B
+```
+
+Đáng lo nhất là connection, vì các đường khác làm B *chậm*, còn hết connection làm B *ngừng hẳn*. `max_connections` đếm chung cho cả instance, trong khi ứng dụng giữ sẵn pool nên số connection nó chiếm bằng số pod × kích thước pool:
+
+```mermaid
+flowchart LR
+  A["Dự án A<br/>6 pod × pool 20 = 120"]
+  B["Dự án B<br/>2 pod × pool 10 = 20"]
+  subgraph PG["Instance: max_connections = 100"]
+    SLOT["100 slot dùng chung"]
+    DA[("proj_a")]
+    DB[("proj_b: đang rảnh")]
+    SLOT --> DA
+    SLOT --> DB
+  end
+  A -- "chiếm 100/100" --> SLOT
+  B -. "FATAL: too many connections" .-x SLOT
+```
+
+B không làm gì sai, database của B đang rảnh, nhưng thứ đã hết là slot của instance. Vấn đề là "đếm chung", nên lời giải là **chia phần cho từng dự án**:
+
+```mermaid
+flowchart LR
+  A["Dự án A<br/>120 client connection"]
+  B["Dự án B<br/>20 client connection"]
+  subgraph PB["PgBouncer"]
+    PA["pool proj_a<br/>max_db_connections = 40"]
+    PBB["pool proj_b<br/>max_db_connections = 20"]
+  end
+  subgraph PG["Instance: max_connections = 100"]
+    DA[("proj_a<br/>CONNECTION LIMIT 45")]
+    DB[("proj_b<br/>CONNECTION LIMIT 25")]
+    RSV["Còn lại: admin, replication, monitoring"]
+  end
+  A -- "vượt 40 thì xếp hàng ở đây" --> PA
+  B --> PBB
+  PA -- "tối đa 40" --> DA
+  PBB -- "tối đa 20" --> DB
+```
+
+PgBouncer là lớp chính vì client vượt trần chỉ phải xếp hàng (A chậm, B không sao). `CONNECTION LIMIT` trong PostgreSQL là lớp chặn cuối, phòng khi có ứng dụng nối thẳng.
+
+Trần connection chỉ giải quyết chuyện hết chỗ. Query nặng của A vẫn làm B chậm (giảm được bằng `statement_timeout`), còn ghi hàng loạt làm replica trễ thì không có cấu hình nào chặn. Tức là ở chung instance, ta bảo đảm được B **kết nối được** và **không bị lộ dữ liệu**, nhưng không bảo đảm được **hiệu năng** của B.
+
+### Replica và backup cắt ở tầng nào
+
+Replica hoạt động bằng cách phát lại WAL, mà WAL là một dòng duy nhất trộn thay đổi của mọi database. Nên replica buộc phải là bản sao **cả instance**:
+
+```mermaid
+flowchart LR
+  subgraph P["Instance primary"]
+    PA[("proj_a")]
+    PB[("proj_b")]
+    W["Một dòng WAL"]
+    PA --> W
+    PB --> W
+  end
+  subgraph R["Physical replica: bản sao cả instance"]
+    RA[("proj_a")]
+    RB[("proj_b")]
+  end
+  subgraph N["Instance khác"]
+    NA[("chỉ proj_a")]
+  end
+  BK["Backup + WAL lưu trữ<br/>PITR cả instance"]
+  W -- "physical: toàn bộ WAL" --> R
+  W -- "logical: chỉ thay đổi của proj_a" --> N
+  W -- "lưu trữ" --> BK
+```
+
+Hệ quả: replica lag, failover và khôi phục theo thời điểm (PITR) đều chung cho mọi dự án trong instance. **Hai dự án cần RPO/RTO khác nhau thì không thể ở chung instance.**
+
+Logical replication thì lọc được theo database. Nó cho ta lối ra: dự án lớn lên thì sao chép database của nó sang instance mới rồi cắt chuyển. Đây là lý do nên để mỗi dự án một database.
+
+### Chọn mô hình và quy hoạch
+
+```mermaid
+flowchart TB
+  subgraph M2["② Schema riêng"]
+    subgraph I2["Instance"]
+      subgraph D2["Database"]
+        SA["Schema A"]
+        SB2["Schema B"]
+      end
+    end
+  end
+  subgraph M1["① Chung bảng"]
+    subgraph I1["Instance"]
+      subgraph D1["Database"]
+        T["Bảng orders<br/>tenant_id = A, B, C"]
+      end
+    end
+  end
+  subgraph M4["④ Instance riêng"]
+    subgraph I4b["Instance B"]
+      Y[("Database B")]
+    end
+    subgraph I4a["Instance A"]
+      X[("Database A")]
+    end
+  end
+  subgraph M3["③ Database riêng"]
+    subgraph I3["Instance"]
+      DA3[("Database A")]
+      DB3[("Database B")]
+    end
+  end
+  M2 ~~~ M4
+  M1 ~~~ M3
+```
+
+Ba mô hình đầu nằm chung một khung instance, nên **đi từ ① đến ③ không tăng thêm chút cô lập nào về hiệu năng và replica**. Chúng chỉ khác nhau về mức tách biệt logic và cái giá phải trả:
+
+- **① Chung bảng**: rẻ nhất, chịu được rất nhiều tenant; phải dùng Row-Level Security để ép điều kiện `tenant_id`.
+- **② Schema riêng**: sao lưu, xoá riêng được; mỗi lần đổi cấu trúc phải chạy lại cho từng schema.
+- **③ Database riêng**: có lối ra sang instance khác; trả giá bằng connection pool riêng cho từng database.
+- **④ Instance riêng**: duy nhất tách tài nguyên và replica; đắt nhất về vận hành.
+
+Cách gán hợp lý: **instance** theo hạng dịch vụ (cùng RPO/RTO, cùng kiểu tải), **database** theo dự án, còn khách hàng bên trong một sản phẩm thì **chung bảng** hoặc **schema riêng**.
+
+```mermaid
+flowchart TD
+  Q1(["Cần RPO/RTO chặt hơn hạng chung,<br/>hoặc có yêu cầu tuân thủ riêng?"])
+  Q2(["Tải nặng, đột biến,<br/>hay chạy batch, bulk-load?"])
+  Q3(["Cần version PostgreSQL khác?"])
+  OWN["Instance riêng"]
+  SH["Database riêng trong instance dùng chung<br/>+ role riêng + trần connection"]
+  Q4(["Trong dự án có nhiều khách hàng (tenant)?"])
+  ROW["Chung bảng + tenant_id + RLS"]
+  SCH["Schema riêng mỗi tenant"]
+  MOD["Schema chia theo module"]
+  Q1 -- "Có" --> OWN
+  Q1 -- "Không" --> Q2
+  Q2 -- "Có" --> OWN
+  Q2 -- "Không" --> Q3
+  Q3 -- "Có" --> OWN
+  Q3 -- "Không" --> SH
+  SH --> Q4
+  OWN --> Q4
+  Q4 -- "Nhiều, cấu trúc giống nhau" --> ROW
+  Q4 -- "Ít, cần dump hoặc tuỳ biến riêng" --> SCH
+  Q4 -- "Không" --> MOD
+```
+
+Kiến trúc đích khi có nhiều dự án:
+
+```mermaid
+flowchart LR
+  A["Dự án A"]
+  B["Dự án B"]
+  C["Dự án C"]
+  BI["Báo cáo, batch"]
+  P["Thanh toán"]
+  subgraph SHARED["Hạng thường: instance dùng chung"]
+    PB1["PgBouncer<br/>trần connection<br/>theo database"]
+    PG1[("Primary<br/>proj_a, proj_b, proj_c")]
+    R1[("Replica<br/>dự phòng + đọc")]
+    PB1 --> PG1
+    PG1 -- "WAL" --> R1
+  end
+  subgraph CRIT["Hạng quan trọng: instance riêng"]
+    PB2["PgBouncer"]
+    PG2[("Primary<br/>payments")]
+    R2[("Replica đồng bộ<br/>RPO = 0")]
+    PB2 --> PG2
+    PG2 -- "WAL" --> R2
+  end
+  A --> PB1
+  B --> PB1
+  C --> PB1
+  BI -- "query nặng chỉ đọc" --> R1
+  P --> PB2
+```
+
+Mỗi dự án một database và một user riêng, đóng cửa mặc định (database mới tạo thì user nào cũng kết nối được):
+
+```sql
+CREATE ROLE proj_a_app LOGIN CONNECTION LIMIT 40;
+CREATE DATABASE proj_a OWNER proj_a_app CONNECTION LIMIT 45;
+REVOKE CONNECT ON DATABASE proj_a FROM PUBLIC;
+ALTER ROLE proj_a_app SET statement_timeout = '30s';
+```
 
 ---
 ## Vòng đời câu lệnh SQL
@@ -1810,6 +2078,11 @@ DuckDB đọc metadata Parquet, chỉ tải đúng cột `region/created_at/amou
 - PostgreSQL docs — WAL & reliability: https://www.postgresql.org/docs/current/wal-intro.html
 - *The Internals of PostgreSQL* — chương WAL & buffer manager: https://www.interdb.jp/pg/
 - Jay Kreps — *The Log: What every software engineer should know about real-time data's unifying abstraction*: https://engineering.linkedin.com/distributed-systems/log-what-every-software-engineer-should-know-about-real-time-datas-unifying
+- PostgreSQL docs — database cluster, database, schema: https://www.postgresql.org/docs/current/manage-ag-overview.html và https://www.postgresql.org/docs/current/ddl-schemas.html
+- PostgreSQL docs — database file layout: https://www.postgresql.org/docs/current/storage-file-layout.html
+- PostgreSQL docs — logical replication: https://www.postgresql.org/docs/current/logical-replication.html
+- MySQL docs — `CREATE DATABASE` (`CREATE SCHEMA` là từ đồng nghĩa): https://dev.mysql.com/doc/refman/8.0/en/create-database.html
+- PgBouncer — cấu hình pool: https://www.pgbouncer.org/config.html
 - PostgreSQL docs — MVCC, isolation levels: https://www.postgresql.org/docs/current/mvcc.html
 - MySQL InnoDB locking: https://dev.mysql.com/doc/refman/8.0/en/innodb-locking.html
 - Jepsen analyses (kiểm tra consistency thực tế của các DB): https://jepsen.io/analyses
