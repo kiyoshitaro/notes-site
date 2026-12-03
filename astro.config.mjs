@@ -93,6 +93,12 @@ export default defineConfig({
   base: process.env.BASE_PATH ?? '/',
   trailingSlash: 'never',
   build: { format: 'file' },
+  vite: {
+    server: {
+      // Quick tunnels get a new random subdomain on every run.
+      allowedHosts: ['.trycloudflare.com'],
+    },
+  },
   integrations: [
     expressiveCode({
       themes: ['github-light', 'github-dark-dimmed'],
