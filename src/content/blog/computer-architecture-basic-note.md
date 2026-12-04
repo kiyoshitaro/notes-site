@@ -100,11 +100,23 @@ useKatex: false
 
 * **Interrupt**: yêu cầu CPU ngắt dòng lệnh hiện tại và nhảy vào chạy Interrupt Handler (do kernel định nghĩa): I/O interrupt, Disk interrupt.
 
-#### Hyper-Threading: cho phép CPU chạy hai luồng (threads) trên cùng một lõi vật lý bằng cách
+#### Hyper-Threading: cho phép CPU chạy hai luồng (threads) trên cùng một lõi vật lý
 
-* Tạo hai bộ thanh ghi riêng: Mỗi luồng có bộ thanh ghi riêng để lưu trạng thái (dữ liệu, lệnh) của nó.
-* Chia sẻ các tài nguyên khác: ALU, bộ nhớ đệm, và các đơn vị thực thi được chia sẻ giữa hai luồng.
-* Lập lịch thông minh: CPU luân phiên xử lý hai luồng, tận dụng thời gian "rảnh" của tài nguyên để chạy luồng thứ hai.
+**Vì sao cần:** một lõi hiện đại có rất nhiều đơn vị thực thi (vài ALU, đơn vị load/store, FPU…) và mỗi chu kỳ có thể phát 4–8 lệnh, nhưng **một luồng đơn lẻ hiếm khi lấp đầy chúng**. Có ba lý do chính:
+
+* **Lệnh phụ thuộc nhau**: `b = a + 1; c = b * 2` thì lệnh sau phải chờ lệnh trước, nên phần lớn đơn vị thực thi để trống.
+* **Cache miss**: một lần phải xuống RAM mất ~150–300 chu kỳ (xem mục RAM bên dưới). Trong lúc chờ, lõi gần như đứng yên.
+* **Đoán sai nhánh (branch misprediction)**: lõi đã chạy trước theo nhánh đoán sai, phải huỷ hết công việc đó rồi làm lại.
+
+Kết quả là phần cứng đắt tiền bị bỏ phí phần lớn thời gian. Để OS context switch sang luồng khác cũng không giải quyết được, vì một lần switch tốn vài micro giây, lâu hơn cả khoảng chờ ~100 ns cần lấp. Hyper-Threading giải quyết ngay ở tầng phần cứng: lõi giữ sẵn trạng thái của **hai luồng độc lập**. Khi luồng A đang kẹt, lệnh của luồng B (không phụ thuộc A) lấp vào các đơn vị đang rảnh, và không mất chi phí chuyển đổi nào.((Kỹ thuật tổng quát gọi là SMT — Simultaneous Multithreading; "Hyper-Threading" là tên thương mại của Intel. GPU đẩy đúng ý tưởng này lên cực đoan: một SM giữ hàng chục warp để giấu độ trễ bộ nhớ.))
+
+**Cách làm:**
+
+* **Nhân đôi phần rẻ:** mỗi luồng có bộ thanh ghi và Program Counter riêng để giữ trạng thái của mình. Phần này chỉ tốn khoảng ~5% diện tích chip.
+* **Dùng chung phần đắt:** ALU, cache, bộ dự đoán nhánh và các đơn vị thực thi được chia sẻ giữa hai luồng.
+* **Phát lệnh đan xen:** trong *cùng một chu kỳ*, bộ lập lịch có thể phát lệnh của cả hai luồng vào các đơn vị đang trống, chứ không đợi hết lượt luồng này mới tới luồng kia.
+
+**Cái giá:** hai luồng tranh nhau cache và đơn vị thực thi, nên tổng throughput thường chỉ tăng khoảng **15–30%** chứ không gấp đôi, và mỗi luồng riêng lẻ còn chạy chậm hơn lúc độc chiếm lõi. Với code đã vắt kiệt đơn vị tính (ví dụ tính toán số học dày đặc) thì lợi ích gần như bằng không. Ngoài ra, chia sẻ cache giữa hai luồng mở ra kênh rò rỉ thông tin (side-channel), nên một số môi trường cloud/bảo mật tắt Hyper-Threading.
 
 ---
 
@@ -769,7 +781,31 @@ So sánh với 2 lần `open()` riêng (vd 2 process độc lập): mỗi lần 
     * Hàng đợi nhiều thread có thể push/pop (dùng atomic operations: compare-and-swap (CAS)) mà không cần mutex, có xung đột → retry → không chặn luồng.
     * Khó implement đúng, khó khi logic phức tạp.
     * Dùng nhiều trong: Thread pool, Message passing giữa thread → HFT, Linux kernel, Game engine,...
-    * RabbitMQ dùng Blocking queue, semaphore → Reliable/routing. Kafka: Lock-free log, atomic offset → High-throughput.
+
+    * **Vấn đề của mutex**: thread đang giữ khóa có thể bị OS preempt giữa chừng → *mọi* thread khác phải ngủ chờ nó → 1 thread kẹt kéo cả hệ thống kẹt.
+    * **Bản chất lock-free**: không ai được "giữ cửa". Mỗi thread: (1) đọc trạng thái, (2) chuẩn bị thay đổi ở chỗ riêng, (3) chốt bằng **một** lệnh CAS — *"nếu `tail` vẫn là giá trị tôi đã đọc thì đổi sang của tôi"*; thua → đọc lại, thử lại.
+      * CAS thất bại = có thread khác vừa thành công → hệ thống luôn tiến lên, thread bị dừng chỉ tự thiệt mình.
+      * Hình dung: cuối hàng đợi luôn có **1 chiếc ghế trống**. CAS = *"ngồi xuống nếu ghế còn trống"* — CPU đảm bảo chỉ 1 người ngồi được. Người chậm chân không đứng chờ ai, chỉ nhìn sang ghế trống kế tiếp.
+
+      ```
+      Mutex     : 🔒 bảo vệ giữ cửa, mỗi lần cho 1 người vào → bảo vệ ngủ gật = cả hàng đứng im
+      Lock-free : không có cửa, ai nhanh thì ngồi, ai trượt thì ngồi ghế sau
+
+      [A] → [B] → 🪑            T1 (X) và T2 (Y) cùng lao vào ghế trống sau B
+      [A] → [B] → [X] → 🪑      T1 ngồi được ✅ ; T2 trượt ❌ (ghế đã có người)
+      [A] → [B] → [X] → [Y]     T2 nhìn ghế kế tiếp, ngồi ✅ — không ai phải ngủ chờ
+      ```
+
+    * **Dạng phổ biến nhất — SPSC ring buffer** (1 producer, 1 consumer): không cần CAS, chỉ cần **chia quyền**: producer duy nhất ghi `tail`, consumer duy nhất ghi `head` → không bao giờ 2 người ghi cùng 1 biến.
+      * Quy tắc then chốt: ghi dữ liệu vào ô **rồi mới** tăng `tail` (memory order `release`/`acquire`) — như bỏ hàng vào hộp thư rồi mới dựng cờ.
+
+    * **Khó ở đâu**: ABA (CAS chỉ so giá trị, địa chỉ cũ bị tái sử dụng vẫn "khớp"), không được free node ngay khi thread khác có thể đang đọc, memory ordering. Queue rỗng thì phải spin (tốn CPU) thay vì ngủ.
+    * **Khi nào dùng**: mặc định dùng mutex. Lock-free khi cần **latency ổn định, không giật** trên đường nóng — và dùng thư viện có sẵn (`boost::lockfree`, `moodycamel`, `crossbeam`).
+    * **Ứng dụng**:
+      * HFT: các thread pin core nối nhau bằng SPSC ring (LMAX Disruptor) → không syscall, không ngủ, latency µs.
+      * Audio/game: thread real-time không được chờ mutex của UI thread → nhận tham số qua SPSC.
+      * io_uring: SQ/CQ là 2 ring chia sẻ user ↔ kernel, mỗi bên ghi `tail` của mình.
+      * Kafka (cùng triết lý chia quyền): log chỉ append, mỗi consumer tự giữ offset → không cần khóa chung. RabbitMQ: blocking queue + ack → ưu tiên reliable/routing.
 
   * **RCU – Read-Copy-Update**:
     * Cho phép nhiều thread đọc dữ liệu mà không cần khóa.
@@ -1020,3 +1056,4 @@ Mỗi namespace ảo hóa **một loại tài nguyên hệ thống**, cho proces
 * **Ảo hóa = thêm tầng gián tiếp rồi chia + cách ly tài nguyên** — cùng một ý tưởng từ MMU (ảo hóa RAM) → process (ảo hóa CPU) → container (ảo hóa OS view) → VM (ảo hóa cả máy). Khác nhau ở **ảo hóa tới mức nào**.
 * **Một trục trade-off duy nhất**: cách ly mạnh ↔ overhead nhỏ. VM, microVM, sandbox, container chỉ là **các điểm khác nhau trên cùng trục đó**.
 * **Container không nhẹ vì "ảo hóa giỏi hơn" — nó nhẹ vì KHÔNG ảo hóa phần cứng**, chỉ mượn lại namespaces + cgroups + overlayfs sẵn có trong kernel. VM nặng vì gánh **nguyên một kernel + 2D paging + VMExit** để đổi lấy cách ly cứng.
+* 

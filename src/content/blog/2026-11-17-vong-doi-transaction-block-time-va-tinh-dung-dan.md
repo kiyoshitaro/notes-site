@@ -9,9 +9,9 @@ cat: "architecture"
 useKatex: false
 ---
 
-# Vòng đời một transaction: từ nonce, mempool, block time đến tính đúng đắn trong wCBDC
+# Vòng đời một transaction: từ nonce, mempool, block time
 
-Bài này bắt đầu từ năm thắc mắc tưởng như rời nhau. Hạ block time xuống để confirm nhanh hơn thì chuyện gì xảy ra, khi block time có vẻ chỉ là thời gian gom batch? Nonce có phải để sắp thứ tự giao dịch không, sao lại sinh được ở local, và UTXO thì dùng gì thay? Mempool các node lệch nhau thì đồng thuận có hỏng không? Block time là một config hay là hệ quả của tổng các độ trễ? Và nếu coi blockchain là một database thì nó tệ hơn ở đâu, permissioned chain có thoát được không, wCBDC phải chú ý gì?
+Bài này bắt đầu từ năm thắc mắc tưởng như rời nhau. Hạ block time xuống để confirm nhanh hơn thì chuyện gì xảy ra, khi block time có vẻ chỉ là thời gian gom batch? Nonce có phải để sắp thứ tự giao dịch không, sao lại sinh được ở local, và UTXO thì dùng gì thay? Mempool các node lệch nhau thì đồng thuận có hỏng không? Block time là một config hay là hệ quả của tổng các độ trễ? Và nếu coi blockchain là một database thì nó tệ hơn ở đâu, permissioned chain có thoát được không?
 
 Năm câu này có chung một gốc: **một transaction đi qua những đâu, và vì sao phải đi qua đó**. Vì vậy bài dựng lại con đường ấy trước (§1–§2), rồi trả lời từng thắc mắc tại đúng chặng nó nằm (§3–§9).
 
